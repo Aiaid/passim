@@ -7,26 +7,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/docker/docker/api/types/network"
 )
 
 // DeployRequest holds everything needed to deploy an application.
 type DeployRequest struct {
-	AppID       string
-	AppName     string // template name used as container name prefix
-	Image       string
-	Env         map[string]string
-	Ports       []string
-	Volumes     []string
-	Labels      map[string]string
-	CapAdd      []string
-	Sysctls     map[string]string
-	Args        []string
-	ExtraHosts   []string
-	NetworkName  string // Docker network to join (e.g. "passim")
-	ConfigFiles  []DeployConfigFile
-	DataDir      string // base data directory (e.g. /data)
-	DataVolume   string // Docker named volume for DataDir (e.g. "passim_passim-data")
-	DataHostPath string // host bind-mount source for DataDir (e.g. "/opt/passim/data")
+	AppID            string
+	AppName          string // template name used as container name prefix
+	Image            string
+	Env              map[string]string
+	Ports            []string
+	Volumes          []string
+	Labels           map[string]string
+	CapAdd           []string
+	Sysctls          map[string]string
+	Args             []string
+	ExtraHosts       []string
+	NetworkName      string // Docker network to join (e.g. "passim")
+	DualStackNetwork string // Primary network for dual-stack apps, with NetworkName for callbacks.
+	ConfigFiles      []DeployConfigFile
+	DataDir          string // base data directory (e.g. /data)
+	DataVolume       string // Docker named volume for DataDir (e.g. "passim_passim-data")
+	DataHostPath     string // host bind-mount source for DataDir (e.g. "/opt/passim/data")
 }
 
 // DeployConfigFile is a config file to write before starting the container.
@@ -103,6 +106,14 @@ func CreateAndRun(ctx context.Context, client DockerClient, req *DeployRequest) 
 		DataDir:       req.DataDir,
 		DataVolume:    req.DataVolume,
 		DataHostPath:  req.DataHostPath,
+	}
+	if req.DualStackNetwork != "" {
+		cfg.NetworkMode = req.DualStackNetwork
+		cfg.NetworkName = ""
+		cfg.NetworkEndpoints = map[string]*network.EndpointSettings{
+			req.DualStackNetwork: {GwPriority: 1},
+			req.NetworkName:      {},
+		}
 	}
 
 	id, err := client.CreateAndStartContainer(ctx, cfg)

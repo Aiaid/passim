@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"embed"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -95,8 +98,50 @@ func main() {
 	sslDomain := os.Getenv("SSL_DOMAIN")
 	sslBaseDomain := os.Getenv("DNS_BASE_DOMAIN") // DNS reflector (e.g., "dns.passim.io")
 	sslEmail := os.Getenv("SSL_EMAIL")
+	port := getEnvDefault("PORT", "8443")
+	publicPort := getEnvDefault("MANAGEMENT_PORT", port)
+	if n, err := strconv.Atoi(publicPort); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != publicPort {
+		log.Fatal("MANAGEMENT_PORT must be a port number between 1 and 65535")
+	}
+	dualNetwork := os.Getenv("PASSIM_DUAL_STACK_NETWORK")
+	appNetwork := getEnvDefault("PASSIM_APP_NETWORK", "passim")
+	bind4, bind6 := getEnvDefault("PASSIM_BIND_IPV4", "0.0.0.0"), getEnvDefault("PASSIM_BIND_IPV6", "::")
+	if dualNetwork != "" {
+		ip4, err4 := netip.ParseAddr(bind4)
+		ip6, err6 := netip.ParseAddr(bind6)
+		if err4 != nil || !ip4.Is4() || err6 != nil || !ip6.Is6() || ip6.Is4In6() || ip6.Zone() != "" {
+			log.Fatal("PASSIM_BIND_IPV4 and PASSIM_BIND_IPV6 must be IPv4 and IPv6 host addresses")
+		}
+		if dockerClient == nil || dualNetwork == appNetwork {
+			log.Fatal("PASSIM_DUAL_STACK_NETWORK requires a separate Docker bridge")
+		}
+		hostname, _ := os.Hostname()
+		info, err := dockerClient.InspectContainer(context.Background(), hostname)
+		if err != nil || info.NetworkSettings == nil {
+			log.Fatal("cannot inspect Passim's Docker network; check the Docker socket mount")
+		}
+		endpoint := info.NetworkSettings.Networks[dualNetwork]
+		if info.HostConfig == nil || string(info.HostConfig.NetworkMode) != dualNetwork || endpoint == nil || endpoint.IPAddress == "" || endpoint.GlobalIPv6Address == "" {
+			log.Fatalf("Passim must start on Docker network %q with both IPv4 and IPv6 addresses", dualNetwork)
+		}
+	}
+	if sslDomain != "" {
+		sslDomain, err = ssl.NormalizeDomain(sslDomain)
+		if err != nil {
+			log.Fatalf("invalid SSL_DOMAIN: %v", err)
+		}
+	} else if (sslMode == "auto" || sslMode == "letsencrypt") && os.Getenv("DNS_DUAL_STACK") == "true" {
+		sslDomain, err = loadReflectorDomain(database, sslBaseDomain, ssl.DiscoverDualStackDomain)
+		if err != nil {
+			log.Fatalf("configure dual-stack TLS domain: %v", err)
+		}
+		if label, _, _ := strings.Cut(sslDomain, "."); len(label) == 8 {
+			log.Printf("using IPv4-only 2DNS hostname %s; set SSL_DOMAIN to adopt a dual-stack hostname", sslDomain)
+		}
+	}
 
 	var sslMgr *ssl.SSLManager
+	var tlsConfig *tls.Config
 	if sslMode != "off" {
 		sslMgr = ssl.NewSSLManager(ssl.SSLManagerConfig{
 			Mode:       sslMode,
@@ -106,8 +151,13 @@ func main() {
 			Email:      sslEmail,
 		})
 		if err := sslMgr.Init(); err != nil {
-			log.Printf("warning: SSL init failed: %v", err)
+			log.Fatalf("SSL init failed: %v", err)
 		}
+		tlsConfig, err = sslMgr.GetTLSConfig()
+		if err != nil {
+			log.Fatalf("TLS configuration failed: %v", err)
+		}
+		sslDomain = sslMgr.GetDomain()
 	}
 
 	// Eagerly initialise the ACME HTTP-01 challenge handler so that
@@ -115,7 +165,13 @@ func main() {
 	// The returned handler is reused by the port-80 HTTP server below.
 	var acmeHandler http.Handler
 	if sslMgr != nil {
-		acmeHandler = sslMgr.HTTPChallengeHandler()
+		var redirect http.Handler
+		if sslDomain != "" {
+			redirect = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, managementURL("https", sslDomain, publicPort)+r.URL.RequestURI(), http.StatusMovedPermanently)
+			})
+		}
+		acmeHandler = sslMgr.HTTPHandler(redirect)
 	}
 
 	// Export SSL cert to shared directory for child containers
@@ -180,32 +236,24 @@ func main() {
 
 	// WebAuthn manager — rpID/rpOrigin must match the domain the browser sees.
 	// rpOrigin must include non-standard ports (anything other than 443 for HTTPS / 80 for HTTP).
-	// Priority: SSL_DOMAIN > sslMgr.GetDomain() (DNS reflector) > localhost
+	// Priority: explicit or discovered canonical domain, then localhost.
 	rpID := "localhost"
 	scheme := "https"
 	if sslMode == "off" {
 		scheme = "http"
 	}
-	port := getEnvDefault("PORT", "8443")
-	// Determine if we need to append the port to the origin.
-	// Standard ports (443 for https, 80 for http) are omitted by browsers.
-	portSuffix := ""
-	if (scheme == "https" && port != "443") || (scheme == "http" && port != "80") {
-		portSuffix = ":" + port
-	}
-	rpOrigin := scheme + "://localhost" + portSuffix
 	if sslDomain != "" {
 		rpID = sslDomain
-		rpOrigin = scheme + "://" + sslDomain + portSuffix
-	} else if sslMgr != nil && sslMgr.GetDomain() != "" {
-		rpID = sslMgr.GetDomain()
-		rpOrigin = scheme + "://" + sslMgr.GetDomain() + portSuffix
 	}
+	rpOrigin := managementURL(scheme, rpID, publicPort)
 	webauthnMgr, err := auth.NewWebAuthnManager(rpID, rpOrigin)
 	if err != nil {
 		log.Printf("warning: WebAuthn init failed: %v", err)
 	}
 	log.Printf("webauthn: rpID=%s rpOrigin=%s", rpID, rpOrigin)
+	if sslDomain != "" {
+		log.Printf("Passim URL: %s", rpOrigin)
+	}
 
 	// Auto-discover Docker volume/bind mount backing dataDir (for Docker-in-Docker deploys)
 	dataVolume := os.Getenv("DATA_VOLUME") // explicit override
@@ -223,17 +271,27 @@ func main() {
 	// Passim joins with alias "passim" so deployed apps can reach it via DNS.
 	if dockerClient != nil {
 		ctx := context.Background()
-		if err := dockerClient.EnsureNetwork(ctx, "passim"); err != nil {
+		if err := dockerClient.EnsureNetwork(ctx, appNetwork); err != nil {
+			if dualNetwork != "" {
+				log.Fatalf("failed to ensure passim network: %v", err)
+			}
 			log.Printf("warning: failed to ensure passim network: %v", err)
 		} else {
 			hostname, _ := os.Hostname()
-			if err := dockerClient.ConnectNetwork(ctx, "passim", hostname, []string{"passim"}); err != nil {
+			aliases := []string{"passim"}
+			if dualNetwork != "" && sslDomain != "" {
+				aliases = append(aliases, sslDomain)
+			}
+			if err := dockerClient.ConnectNetwork(ctx, appNetwork, hostname, aliases); err != nil {
 				// Ignore "already connected" errors
 				if !strings.Contains(err.Error(), "already exists") {
+					if dualNetwork != "" {
+						log.Fatalf("failed to join passim network: %v", err)
+					}
 					log.Printf("warning: failed to join passim network: %v", err)
 				}
 			} else {
-				log.Printf("joined passim Docker network (alias: passim)")
+				log.Printf("joined Docker app network %s (alias: passim)", appNetwork)
 			}
 		}
 	}
@@ -261,23 +319,27 @@ func main() {
 	}
 
 	deps := api.Deps{
-		DB:               database,
-		JWT:              jwtMgr,
-		WebAuthn:         webauthnMgr,
-		Pairing:          pairingStore,
-		Docker:           dockerClient,
-		Templates:        registry,
-		SSL:              sslMgr,
-		Iperf:            iperfSrv,
-		Tasks:            taskQueue,
-		SSE:              sseBroker,
-		NodeHub:          nodeHub,
-		DataDir:          dataDir,
-		DataVolume:       dataVolume,
-		DataHostPath:     dataHostPath,
-		Checker:          checker,
-		Updater:          updater,
-		MetricsCollector: metricsCollector,
+		DB:                database,
+		JWT:               jwtMgr,
+		WebAuthn:          webauthnMgr,
+		Pairing:           pairingStore,
+		Docker:            dockerClient,
+		Templates:         registry,
+		SSL:               sslMgr,
+		Iperf:             iperfSrv,
+		Tasks:             taskQueue,
+		SSE:               sseBroker,
+		NodeHub:           nodeHub,
+		DataDir:           dataDir,
+		DataVolume:        dataVolume,
+		DataHostPath:      dataHostPath,
+		DualStackNetwork:  dualNetwork,
+		AppNetwork:        appNetwork,
+		DualStackBindIPv4: bind4,
+		DualStackBindIPv6: bind6,
+		Checker:           checker,
+		Updater:           updater,
+		MetricsCollector:  metricsCollector,
 	}
 
 	// Register task handlers (deploy/undeploy) — after deps assembled
@@ -305,13 +367,11 @@ func main() {
 	}
 	api.ServeStatic(router.(*gin.Engine), webFS)
 
-	addr := ":8443"
-	if port := os.Getenv("PORT"); port != "" {
-		addr = ":" + port
-	}
+	addr := ":" + port
 
 	srv := &http.Server{
 		Addr:         addr,
+		TLSConfig:    tlsConfig,
 		Handler:      router,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
@@ -327,18 +387,9 @@ func main() {
 			return
 		}
 
-		tlsConfig, tlsErr := sslMgr.GetTLSConfig()
-		if tlsErr != nil {
-			log.Printf("warning: TLS not available (%v), serving HTTP only", tlsErr)
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("server error: %v", err)
-			}
-		} else {
-			srv.TLSConfig = tlsConfig
-			log.Printf("passim listening on %s (HTTPS)", addr)
-			if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("server error: %v", err)
-			}
+		log.Printf("passim listening on %s (HTTPS)", addr)
+		if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
 		}
 	}()
 
@@ -369,7 +420,7 @@ func main() {
 	// If the operator launched this node with INVITE/HUB env vars, register
 	// with the hub in the background. Runs only on first boot (when Init
 	// returned a plaintext key); subsequent boots skip silently.
-	setup.MaybeJoinHub(updateCtx, database, sslMgr, getEnvDefault("PORT", "8443"), firstBootAPIKey)
+	setup.MaybeJoinHub(updateCtx, database, sslMgr, publicPort, firstBootAPIKey)
 
 	// Stop all metrics pollers on shutdown
 	if metricsCollector != nil {
@@ -387,6 +438,30 @@ func main() {
 		log.Fatalf("forced shutdown: %v", err)
 	}
 	log.Println("bye")
+}
+
+func managementURL(scheme, domain, port string) string {
+	if (scheme == "https" && port != "443") || (scheme == "http" && port != "80") {
+		domain += ":" + port
+	}
+	return scheme + "://" + domain
+}
+
+func loadReflectorDomain(database *sql.DB, base string, discover func(string) (string, error)) (string, error) {
+	base, err := ssl.NormalizeDomain(base)
+	if err != nil {
+		return "", err
+	}
+	key := "dual_stack_domain:" + base
+	domain, err := db.GetConfig(database, key)
+	if err != nil || domain != "" {
+		return domain, err
+	}
+	domain, err = discover(base)
+	if err != nil {
+		return "", err
+	}
+	return domain, db.SetConfig(database, key, domain)
 }
 
 // runUpdateExec handles the "passim update-exec" subcommand.

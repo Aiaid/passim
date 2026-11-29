@@ -14,11 +14,12 @@ import (
 
 // NodeContext provides node info for template rendering.
 type NodeContext struct {
-	PublicIP  string
-	Hostname  string
-	Country   string
-	DataDir   string
-	Domain    string // SSL domain (e.g. "abc.dns.passim.io")
+	PublicIP string
+	Endpoint string // Optional connection hostname, separate from TLS SNI.
+	Hostname string
+	Country  string
+	DataDir  string
+	Domain   string // SSL domain (e.g. "abc.dns.passim.io")
 }
 
 // AppContext provides app info for template rendering.
@@ -47,9 +48,9 @@ type ResolvedField struct {
 
 // ResolvedURL represents a rendered URI scheme.
 type ResolvedURL struct {
-	Name   string `json:"name"`
-	URI    string `json:"scheme"`
-	QR     bool   `json:"qr,omitempty"`
+	Name string `json:"name"`
+	URI  string `json:"scheme"`
+	QR   bool   `json:"qr,omitempty"`
 }
 
 // ResolvedConfig is the fully resolved client configuration for a deployed app.
@@ -225,6 +226,10 @@ func buildTemplateData(app AppContext, node NodeContext) map[string]string {
 
 	// Node variables
 	data["node_public_ip"] = node.PublicIP
+	data["node_endpoint"] = node.Endpoint
+	if node.Endpoint == "" {
+		data["node_endpoint"] = node.PublicIP
+	}
 	data["node_hostname"] = node.Hostname
 	data["node_country"] = node.Country
 	data["node_data_dir"] = node.DataDir

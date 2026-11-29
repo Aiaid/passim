@@ -67,6 +67,13 @@ func NewSSLManager(cfg SSLManagerConfig) *SSLManager {
 
 // Init initialises the SSL manager based on its mode.
 func (m *SSLManager) Init() error {
+	if m.domain != "" {
+		domain, err := NormalizeDomain(m.domain)
+		if err != nil {
+			return err
+		}
+		m.domain = domain
+	}
 	switch m.mode {
 	case "self-signed":
 		return m.initSelfSigned()
@@ -81,6 +88,16 @@ func (m *SSLManager) Init() error {
 
 func (m *SSLManager) initSelfSigned() error {
 	certDir := filepath.Join(m.dataDir, "certs")
+	if m.domain != "" && m.domain != "localhost" {
+		// Older deployments used certs/ even for an explicit hostname.
+		// Reuse the certificate if it already covers that name.
+		certPath, keyPath := filepath.Join(certDir, "cert.pem"), filepath.Join(certDir, "key.pem")
+		if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && verifyDomain(cert, m.domain) == nil {
+			m.certPath, m.keyPath = certPath, keyPath
+			return nil
+		}
+		certDir = filepath.Join(m.dataDir, "ssl", "self-signed", m.domain)
+	}
 	certPath := filepath.Join(certDir, "cert.pem")
 	keyPath := filepath.Join(certDir, "key.pem")
 
@@ -91,7 +108,7 @@ func (m *SSLManager) initSelfSigned() error {
 		return nil
 	}
 
-	cp, kp, err := GenerateSelfSigned(certDir)
+	cp, kp, err := generateSelfSigned(certDir, m.domain)
 	if err != nil {
 		return fmt.Errorf("generate self-signed cert: %w", err)
 	}
@@ -185,6 +202,9 @@ func (m *SSLManager) GetTLSConfig() (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load TLS key pair: %w", err)
 		}
+		if err := verifyDomain(cert, m.domain); err != nil {
+			return nil, err
+		}
 
 		return &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -193,15 +213,29 @@ func (m *SSLManager) GetTLSConfig() (*tls.Config, error) {
 	}
 }
 
+func verifyDomain(cert tls.Certificate, domain string) error {
+	if domain == "" {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return err
+	}
+	if err := leaf.VerifyHostname(domain); err != nil {
+		return fmt.Errorf("certificate does not cover SSL_DOMAIN: %w", err)
+	}
+	return nil
+}
+
 // Status returns the current SSL status.
 func (m *SSLManager) Status() SSLStatus {
 	status := SSLStatus{
-		Mode: m.mode,
+		Mode:   m.mode,
+		Domain: m.domain,
 	}
 
 	switch m.mode {
 	case "auto":
-		status.Domain = m.domain
 		if m.autocertMgr == nil {
 			return status
 		}
@@ -223,9 +257,6 @@ func (m *SSLManager) Status() SSLStatus {
 		status.Valid = time.Now().Before(leaf.NotAfter) && time.Now().After(leaf.NotBefore)
 		status.ExpiresAt = leaf.NotAfter.UTC().Format(time.RFC3339)
 		status.Issuer = leaf.Issuer.CommonName
-		if len(leaf.DNSNames) > 0 {
-			status.Domain = leaf.DNSNames[0]
-		}
 		return status
 	default:
 		if m.certPath == "" {
@@ -241,7 +272,9 @@ func (m *SSLManager) Status() SSLStatus {
 		status.Valid = parsed.Valid
 		status.ExpiresAt = parsed.ExpiresAt
 		status.Issuer = parsed.Issuer
-		status.Domain = parsed.Domain
+		if status.Domain == "" {
+			status.Domain = parsed.Domain
+		}
 		return status
 	}
 }
@@ -288,8 +321,12 @@ func (m *SSLManager) Renew(ctx context.Context) error {
 // SetCustomCert stores a user-provided certificate and key, switching to custom mode.
 func (m *SSLManager) SetCustomCert(certPEM, keyPEM []byte) error {
 	// Validate the pair
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
 		return fmt.Errorf("invalid certificate/key pair: %w", err)
+	}
+	if err := verifyDomain(cert, m.domain); err != nil {
+		return err
 	}
 	certDir := filepath.Join(m.dataDir, "certs")
 	if err := os.MkdirAll(certDir, 0755); err != nil {
@@ -312,8 +349,16 @@ func (m *SSLManager) SetCustomCert(certPEM, keyPEM []byte) error {
 // HTTPChallengeHandler returns an HTTP handler for ACME HTTP-01 challenges.
 // For non-auto modes, it redirects HTTP to HTTPS.
 func (m *SSLManager) HTTPChallengeHandler() http.Handler {
+	return m.HTTPHandler(nil)
+}
+
+// HTTPHandler serves ACME HTTP-01 and delegates other requests to fallback.
+func (m *SSLManager) HTTPHandler(fallback http.Handler) http.Handler {
 	if m.mode == "auto" && m.autocertMgr != nil {
-		return m.autocertMgr.HTTPHandler(nil) // nil fallback = redirect to HTTPS
+		return m.autocertMgr.HTTPHandler(fallback)
+	}
+	if fallback != nil {
+		return fallback
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		target := "https://" + r.Host + r.URL.RequestURI()

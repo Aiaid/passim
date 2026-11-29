@@ -3,8 +3,47 @@ package update
 import (
 	"encoding/base64"
 	"encoding/json"
+	"reflect"
 	"testing"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/go-connections/nat"
 )
+
+func TestEncodePreservesManagementBindings(t *testing.T) {
+	ports := nat.PortMap{
+		"8443/tcp": {{HostIP: "192.0.2.4", HostPort: "9443"}, {HostIP: "2001:db8::4", HostPort: "9443"}},
+		"80/tcp":   {{HostIP: "0.0.0.0", HostPort: "80"}, {HostIP: "::", HostPort: "80"}},
+	}
+	mounts := []mount.Mount{{Type: mount.TypeVolume, Source: "passim-data", Target: "/data"}}
+	info := types.ContainerJSON{
+		Config: &container.Config{Env: []string{"MANAGEMENT_PORT=9443", "SSL_DOMAIN=example.net"}},
+		ContainerJSONBase: &container.ContainerJSONBase{HostConfig: &container.HostConfig{
+			NetworkMode: "passim-dual", PortBindings: ports, Mounts: mounts,
+		}},
+		NetworkSettings: &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{
+			"passim-dual": {IPAddress: "172.19.0.5", GlobalIPv6Address: "fd12::5"},
+			"passim":      {Aliases: []string{"passim", "example.net"}},
+		}},
+	}
+	encoded, err := encodeContainerConfig(info, "passim:new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeSwitchConfig(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded.PublishedPorts, ports) || !reflect.DeepEqual(decoded.Mounts, mounts) || !reflect.DeepEqual(decoded.Env, info.Config.Env) {
+		t.Fatalf("recreated config lost bindings, data mount or env: %+v", decoded)
+	}
+	if decoded.NetworkMode != "passim-dual" || !reflect.DeepEqual(decoded.NetworkEndpoints["passim"].Aliases, []string{"passim", "example.net"}) || decoded.NetworkEndpoints["passim-dual"].IPAddress != "" {
+		t.Fatalf("recreated config has incorrect endpoints: %+v", decoded.NetworkEndpoints)
+	}
+}
 
 func TestEncodeDecodeSwitchConfig(t *testing.T) {
 	cfg := SwitchConfig{

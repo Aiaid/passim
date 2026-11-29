@@ -18,6 +18,10 @@ import (
 // SANs include localhost, 127.0.0.1, ::1, plus all IPs found on network interfaces.
 // It writes cert.pem and key.pem to the given directory.
 func GenerateSelfSigned(dir string) (certPath, keyPath string, err error) {
+	return generateSelfSigned(dir, "")
+}
+
+func generateSelfSigned(dir, domain string) (certPath, keyPath string, err error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return "", "", fmt.Errorf("generate RSA key: %w", err)
@@ -29,6 +33,9 @@ func GenerateSelfSigned(dir string) (certPath, keyPath string, err error) {
 	}
 
 	ips, dnsNames := collectSANs()
+	if domain != "" && domain != "localhost" {
+		dnsNames = append(dnsNames, domain)
+	}
 
 	template := &x509.Certificate{
 		SerialNumber: serialNumber,

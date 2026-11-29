@@ -143,6 +143,33 @@ func UpdateAppSettings(database *sql.DB, id string, settings string) error {
 	return nil
 }
 
+func BeginAppRedeploy(database *sql.DB, id string) (bool, error) {
+	res, err := database.Exec(`UPDATE apps SET status = 'deploying', updated_at = ?
+		WHERE id = ? AND status NOT IN ('deploying', 'undeploying')`, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// FinishAppDeploy publishes the new settings and container together.
+func FinishAppDeploy(database *sql.DB, id, containerID, settings string) error {
+	if settings == "" {
+		return UpdateApp(database, id, "running", containerID)
+	}
+	res, err := database.Exec(`UPDATE apps SET status = 'running', container_id = ?, settings = ?, updated_at = ? WHERE id = ?`,
+		containerID, settings, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return fmt.Errorf("app %s not found", id)
+	}
+	return err
+}
+
 func DeleteApp(database *sql.DB, id string) error {
 	res, err := database.Exec(`DELETE FROM apps WHERE id = ?`, id)
 	if err != nil {

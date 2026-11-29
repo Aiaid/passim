@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"time"
 
@@ -21,7 +22,7 @@ import (
 
 // ExecSession represents an interactive exec session attached to a container.
 type ExecSession struct {
-	ID   string               // exec ID (for resize)
+	ID   string                 // exec ID (for resize)
 	Conn types.HijackedResponse // bidirectional stream
 }
 
@@ -82,22 +83,25 @@ type VolumeCreateOpts struct {
 
 // ContainerConfig holds the configuration for creating a new container.
 type ContainerConfig struct {
-	Name          string
-	Image         string
-	Env           []string
-	Ports         []string          // "host:container[/proto]" format
-	Volumes       []string          // "host:container[:ro]" format
-	Labels        map[string]string
-	CapAdd        []string
-	CapDrop       []string
-	Sysctls       map[string]string
-	Cmd           []string
-	Entrypoint    []string
-	ExtraHosts    []string
-	NetworkName   string // Docker network to connect the container to (e.g. "passim")
-	NetworkMode   string // Raw Docker network mode: "host", "none", "container:<id>". Skips NetworkName when non-empty.
-	RestartPolicy string
-	AutoRemove    bool
+	Name             string
+	Image            string
+	Env              []string
+	Ports            []string // "host:container[/proto]" format
+	Volumes          []string // "host:container[:ro]" format
+	Labels           map[string]string
+	CapAdd           []string
+	CapDrop          []string
+	Sysctls          map[string]string
+	Cmd              []string
+	Entrypoint       []string
+	ExtraHosts       []string
+	NetworkName      string // Docker network to connect the container to (e.g. "passim")
+	NetworkMode      string // Raw Docker network mode: "host", "none", "container:<id>". Skips NetworkName when non-empty.
+	NetworkEndpoints map[string]*network.EndpointSettings
+	PortBindings     nat.PortMap   // Explicit bindings take precedence over Ports.
+	Mounts           []mount.Mount // Docker mounts copied when replacing a container.
+	RestartPolicy    string
+	AutoRemove       bool
 
 	// Phase-3 extensions, drawn to cover common compose-spec fields.
 	Healthcheck *HealthcheckConfig
@@ -221,6 +225,12 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, cfg *ContainerConf
 	if err != nil {
 		return "", fmt.Errorf("parse ports: %w", err)
 	}
+	if cfg.PortBindings != nil {
+		portBindings = cfg.PortBindings
+		for port := range portBindings {
+			exposedPorts[port] = struct{}{}
+		}
+	}
 
 	binds, mounts := splitVolumes(cfg.Volumes, cfg.DataDir, cfg.DataVolume, cfg.DataHostPath)
 
@@ -245,7 +255,7 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, cfg *ContainerConf
 
 	hostCfg := &container.HostConfig{
 		Binds:          binds,
-		Mounts:         mounts,
+		Mounts:         append(mounts, cfg.Mounts...),
 		CapAdd:         cfg.CapAdd,
 		CapDrop:        cfg.CapDrop,
 		PortBindings:   portBindings,
@@ -264,8 +274,8 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, cfg *ContainerConf
 		DNSSearch:      cfg.DNSSearch,
 		SecurityOpt:    cfg.SecurityOpt,
 		Resources: container.Resources{
-			Memory:    cfg.MemLimit,
-			NanoCPUs:  cfg.NanoCPUs,
+			Memory:   cfg.MemLimit,
+			NanoCPUs: cfg.NanoCPUs,
 		},
 	}
 
@@ -276,7 +286,11 @@ func (c *Client) CreateAndStartContainer(ctx context.Context, cfg *ContainerConf
 		hostCfg.AutoRemove = true
 	}
 
-	resp, err := c.cli.ContainerCreate(ctx, containerCfg, hostCfg, nil, nil, cfg.Name)
+	var networking *network.NetworkingConfig
+	if len(cfg.NetworkEndpoints) > 0 {
+		networking = &network.NetworkingConfig{EndpointsConfig: cfg.NetworkEndpoints}
+	}
+	resp, err := c.cli.ContainerCreate(ctx, containerCfg, hostCfg, networking, nil, cfg.Name)
 	if err != nil {
 		return "", fmt.Errorf("create container: %w", err)
 	}
@@ -556,7 +570,8 @@ func (c *Client) Ping(ctx context.Context) error {
 	return err
 }
 
-// ParsePortMappings parses "host:container[/proto]" port specs into Docker API types.
+// ParsePortMappings parses "[hostIP:]hostPort:container[/proto]" port specs.
+// Host addresses default to IPv4 wildcard. IPv6 addresses require brackets.
 func ParsePortMappings(ports []string) (nat.PortSet, nat.PortMap, error) {
 	exposedPorts := nat.PortSet{}
 	portBindings := nat.PortMap{}
@@ -571,13 +586,19 @@ func ParsePortMappings(ports []string) (nat.PortSet, nat.PortMap, error) {
 			spec = spec[:idx]
 		}
 
-		parts := strings.SplitN(spec, ":", 2)
-		if len(parts) != 2 {
+		separator := strings.LastIndexByte(spec, ':')
+		if separator < 0 {
 			return nil, nil, fmt.Errorf("invalid port mapping %q: expected host:container", p)
 		}
-
-		hostPort := parts[0]
-		containerPort := parts[1]
+		hostPort, containerPort := spec[:separator], spec[separator+1:]
+		hostIP := "0.0.0.0"
+		if strings.Contains(hostPort, ":") {
+			var err error
+			hostIP, hostPort, err = net.SplitHostPort(hostPort)
+			if err != nil || net.ParseIP(hostIP) == nil {
+				return nil, nil, fmt.Errorf("invalid host IP in port mapping %q", p)
+			}
+		}
 
 		natPort, err := nat.NewPort(proto, containerPort)
 		if err != nil {
@@ -585,9 +606,7 @@ func ParsePortMappings(ports []string) (nat.PortSet, nat.PortMap, error) {
 		}
 
 		exposedPorts[natPort] = struct{}{}
-		portBindings[natPort] = []nat.PortBinding{
-			{HostIP: "0.0.0.0", HostPort: hostPort},
-		}
+		portBindings[natPort] = append(portBindings[natPort], nat.PortBinding{HostIP: hostIP, HostPort: hostPort})
 	}
 
 	return exposedPorts, portBindings, nil

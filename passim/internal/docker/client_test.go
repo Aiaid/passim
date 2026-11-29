@@ -11,6 +11,21 @@ import (
 	"github.com/docker/go-connections/nat"
 )
 
+func TestParseDualStackPortMappings(t *testing.T) {
+	exposed, bindings, err := ParsePortMappings([]string{"8443:443/udp", "[::]:8443:443/udp", "127.0.0.1:9443:8443"})
+	if err != nil || len(exposed) != 2 {
+		t.Fatalf("exposed = %v, bindings = %v, error = %v", exposed, bindings, err)
+	}
+	udp := bindings["443/udp"]
+	if len(udp) != 2 || udp[0] != (nat.PortBinding{HostIP: "0.0.0.0", HostPort: "8443"}) || udp[1] != (nat.PortBinding{HostIP: "::", HostPort: "8443"}) {
+		t.Fatalf("UDP bindings = %v", udp)
+	}
+	tcp := bindings["8443/tcp"]
+	if len(tcp) != 1 || tcp[0] != (nat.PortBinding{HostIP: "127.0.0.1", HostPort: "9443"}) {
+		t.Fatalf("TCP bindings = %v", tcp)
+	}
+}
+
 func TestMockClient_ImplementsInterface(t *testing.T) {
 	var _ DockerClient = &MockClient{}
 }

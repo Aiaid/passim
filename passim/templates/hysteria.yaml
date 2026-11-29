@@ -41,6 +41,26 @@ settings:
     description:
       en-US: "URL to proxy when masquerading as a normal website"
       zh-CN: "伪装为正常网站时代理的 URL"
+  - key: dual_stack
+    type: boolean
+    default: false
+    advanced: true
+    label:
+      en-US: "Dual-stack networking"
+      zh-CN: "双栈网络"
+    description:
+      en-US: "Publish UDP over IPv4 and IPv6 and use a hostname in subscriptions. Requires a dual-stack Passim installation."
+      zh-CN: "通过 IPv4 和 IPv6 发布 UDP，订阅使用域名。需要先为 Passim 启用双栈。"
+  - key: client_hostname
+    type: string
+    default: ""
+    advanced: true
+    label:
+      en-US: "Client hostname"
+      zh-CN: "客户端域名"
+    description:
+      en-US: "Optional A/AAAA hostname for dual-stack connections. Defaults to the Passim TLS hostname."
+      zh-CN: "双栈连接可选的 A/AAAA 域名。默认使用 Passim 的 TLS 域名。"
 generated:
   - key: password
     type: random_string
@@ -67,7 +87,7 @@ clients:
   type: url
   urls:
     - name: "Hysteria 2"
-      scheme: "hysteria2://admin%3A{{settings.password}}@{{node.public_ip}}:{{settings.port}}/?sni={{node.domain}}#{{node.hostname}}"
+      scheme: "hysteria2://admin%3A{{settings.password}}@{{node.endpoint}}:{{settings.port}}/?sni={{node.domain}}#{{node.hostname}}"
       qr: true
   import_urls:
     stash: "stash://install-config?url={{subscribe_url}}"

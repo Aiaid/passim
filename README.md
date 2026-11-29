@@ -34,8 +34,8 @@ docker run -d \
   --restart always \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v passim-data:/data \
-  -p 8443:8443 \
-  -p 80:80 \
+  -p 0.0.0.0:8443:8443 \
+  -p 0.0.0.0:80:80 \
   -e SSL_MODE=letsencrypt \
   -e DNS_BASE_DOMAIN=dns.passim.io \
   ghcr.io/aiaid/passim:latest
@@ -50,16 +50,20 @@ docker logs passim
 ### Install Script Options
 
 ```
---port PORT         Listen port (default: 8443)
+--port PORT         Host management port (default: 8443)
 --api-key KEY       Pre-set API key (default: auto-generated)
---ssl MODE          SSL mode: self-signed | letsencrypt | off (default: letsencrypt)
+--ssl MODE          SSL mode: self-signed | letsencrypt | custom | off (default: letsencrypt)
 --dns-domain DOMAIN DNS reflector base domain (default: dns.passim.io)
 --domain DOMAIN     Your own domain for Let's Encrypt
+--dual-stack        Publish management and ACME over IPv4 and IPv6
+--bind-ipv4 IP      Select a host IPv4 address (default: 0.0.0.0)
+--bind-ipv6 IP      Select a host IPv6 address (default: :: with --dual-stack)
+--dns-dual-stack    Use a dual-stack 2DNS hostname if no domain is supplied
 --email EMAIL       Email for Let's Encrypt
 --data-dir DIR      Host data directory (default: /opt/passim/data)
 --image TAG         Image tag (default: latest)
 --skip-docker       Skip Docker installation
---uninstall         Remove Passim container and data
+--uninstall         Remove the Passim container and keep its data
 ```
 
 **Have your own domain?** Use `--domain` to skip DNS reflector:
@@ -68,6 +72,8 @@ docker logs passim
 curl -fsSL https://raw.githubusercontent.com/aiaid/passim/main/install.sh | \
   sudo bash -s -- --domain example.com --email you@example.com
 ```
+
+For IPv4 and IPv6 management access and Hysteria subscriptions, see [native dual-stack deployment](Doc/specs/dual-stack.md) or [原生双栈部署](Doc/specs/dual-stack.zh.md).
 
 ### Ports
 
@@ -83,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/aiaid/passim/main/install.sh | \
 |----------|---------|-------------|
 | `PORT` | `8443` | Listen port |
 | `API_KEY` | *(auto-generated)* | Pre-set API key; omit to auto-generate on first run |
-| `SSL_MODE` | `letsencrypt` | `self-signed` / `letsencrypt` / `off` |
+| `SSL_MODE` | `self-signed` in the binary, `letsencrypt` in the installer | `self-signed` / `letsencrypt` / `custom` / `off` |
 | `SSL_DOMAIN` | — | Your own domain for Let's Encrypt (highest priority) |
 | `SSL_EMAIL` | — | Contact email for Let's Encrypt |
 | `DNS_BASE_DOMAIN` | `dns.passim.io` | DNS reflector base domain; auto-discovers public IP when `SSL_DOMAIN` is not set |

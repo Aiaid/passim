@@ -22,15 +22,15 @@ import (
 
 // clientConfigResponse is the JSON shape for GET /api/apps/:id/client-config.
 type clientConfigResponse struct {
-	Type           string                    `json:"type"`
-	QR             bool                      `json:"qr,omitempty"`
-	Files          []clientConfigFile        `json:"files,omitempty"`
-	Fields         []clientConfigField       `json:"fields,omitempty"`
-	URLs           []clientConfigURL         `json:"urls,omitempty"`
-	ImportURLs     map[string]string         `json:"import_urls,omitempty"`
-	ShareSupported bool              `json:"share_supported"`
-	ShareToken     string            `json:"share_token,omitempty"`
-	ShareTokens    map[int]string    `json:"share_tokens,omitempty"`
+	Type           string              `json:"type"`
+	QR             bool                `json:"qr,omitempty"`
+	Files          []clientConfigFile  `json:"files,omitempty"`
+	Fields         []clientConfigField `json:"fields,omitempty"`
+	URLs           []clientConfigURL   `json:"urls,omitempty"`
+	ImportURLs     map[string]string   `json:"import_urls,omitempty"`
+	ShareSupported bool                `json:"share_supported"`
+	ShareToken     string              `json:"share_token,omitempty"`
+	ShareTokens    map[int]string      `json:"share_tokens,omitempty"`
 }
 
 type clientConfigFile struct {
@@ -338,11 +338,17 @@ func buildContexts(deps Deps, app *db.App, t *tmpl.Template) (clientcfg.AppConte
 		sslDomain = deps.SSL.GetDomain()
 	}
 	nodeCtx := clientcfg.NodeContext{
-		PublicIP:  cfgIP,
-		Hostname:  hostname,
-		Country:   cfgCC,
-		DataDir:   dataDir,
-		Domain:    sslDomain,
+		PublicIP: cfgIP,
+		Hostname: hostname,
+		Country:  cfgCC,
+		DataDir:  dataDir,
+		Domain:   sslDomain,
+	}
+	if app.Template == "hysteria" && settings["dual_stack"] == true {
+		nodeCtx.Endpoint, _ = settings["client_hostname"].(string)
+		if nodeCtx.Endpoint == "" {
+			nodeCtx.Endpoint = sslDomain
+		}
 	}
 
 	return appCtx, nodeCtx

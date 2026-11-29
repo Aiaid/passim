@@ -10,6 +10,9 @@ import (
 	"os"
 
 	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/go-connections/nat"
 	"github.com/passim/passim/internal/docker"
 )
 
@@ -74,7 +77,8 @@ func (u *Updater) Execute(ctx context.Context, targetVersion string) error {
 		return fmt.Errorf("encode config: %w", err)
 	}
 
-	// 4. Launch helper container (using the NEW image) to do the switch
+	// 4. Use the current image so the helper understands the snapshot format
+	// even when switching to an older target image.
 	containerName := selfInfo.Name
 	if len(containerName) > 0 && containerName[0] == '/' {
 		containerName = containerName[1:]
@@ -87,7 +91,7 @@ func (u *Updater) Execute(ctx context.Context, targetVersion string) error {
 
 	helperCfg := &docker.ContainerConfig{
 		Name:  "passim-updater",
-		Image: newImage,
+		Image: selfInfo.Image,
 		Cmd: []string{
 			"passim", "update-exec",
 			"--target=" + selfID,
@@ -96,6 +100,9 @@ func (u *Updater) Execute(ctx context.Context, targetVersion string) error {
 		},
 		Volumes:    []string{"/var/run/docker.sock:/var/run/docker.sock"},
 		AutoRemove: true,
+	}
+	if selfInfo.HostConfig != nil && selfInfo.HostConfig.NetworkMode.IsUserDefined() {
+		helperCfg.NetworkMode = string(selfInfo.HostConfig.NetworkMode)
 	}
 
 	log.Printf("update: launching helper container for switch to %s", targetVersion)
@@ -109,13 +116,17 @@ func (u *Updater) Execute(ctx context.Context, targetVersion string) error {
 
 // SwitchConfig holds the container configuration needed to recreate it.
 type SwitchConfig struct {
-	Image        string            `json:"image"`
-	Env          []string          `json:"env"`
-	Binds        []string          `json:"binds"`
-	PortBindings map[string]string `json:"port_bindings"` // "8443/tcp" -> "8443"
-	Labels       map[string]string `json:"labels"`
-	CapAdd       []string          `json:"cap_add"`
-	RestartPolicy string           `json:"restart_policy"`
+	Image            string                               `json:"image"`
+	Env              []string                             `json:"env"`
+	Binds            []string                             `json:"binds"`
+	PortBindings     map[string]string                    `json:"port_bindings,omitempty"` // legacy helper payload
+	PublishedPorts   nat.PortMap                          `json:"published_ports"`
+	NetworkMode      string                               `json:"network_mode,omitempty"`
+	NetworkEndpoints map[string]*network.EndpointSettings `json:"network_endpoints,omitempty"`
+	Mounts           []mount.Mount                        `json:"mounts,omitempty"`
+	Labels           map[string]string                    `json:"labels"`
+	CapAdd           []string                             `json:"cap_add"`
+	RestartPolicy    string                               `json:"restart_policy"`
 }
 
 // encodeContainerConfig extracts the relevant config from a ContainerJSON
@@ -129,13 +140,18 @@ func encodeContainerConfig(info types.ContainerJSON, newImage string) (string, e
 
 	if info.HostConfig != nil {
 		cfg.Binds = info.HostConfig.Binds
+		cfg.Mounts = info.HostConfig.Mounts
 		cfg.CapAdd = info.HostConfig.CapAdd
 		cfg.RestartPolicy = string(info.HostConfig.RestartPolicy.Name)
 
-		cfg.PortBindings = make(map[string]string)
-		for port, bindings := range info.HostConfig.PortBindings {
-			if len(bindings) > 0 {
-				cfg.PortBindings[string(port)] = bindings[0].HostPort
+		cfg.PublishedPorts = info.HostConfig.PortBindings
+		cfg.NetworkMode = string(info.HostConfig.NetworkMode)
+		if info.HostConfig.NetworkMode.IsUserDefined() && info.NetworkSettings != nil {
+			cfg.NetworkEndpoints = make(map[string]*network.EndpointSettings)
+			for name, endpoint := range info.NetworkSettings.Networks {
+				cfg.NetworkEndpoints[name] = &network.EndpointSettings{
+					Aliases: endpoint.Aliases, IPAMConfig: endpoint.IPAMConfig, GwPriority: endpoint.GwPriority,
+				}
 			}
 		}
 	}

@@ -82,6 +82,7 @@ func startE2EServer(t *testing.T) (baseURL string, apiKey string, database *sql.
 		JWT:       jwtMgr,
 		Docker:    mock,
 		Templates: reg,
+		DataDir:   tempDir,
 		Tasks:     q,
 		SSE:       broker,
 	}

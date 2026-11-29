@@ -1,6 +1,7 @@
 package ssl
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -75,9 +76,7 @@ func TestIPToBase32_DNSSafe(t *testing.T) {
 }
 
 // TestIPToBase32_PinnedVectors freezes the exact encoding for specific IPs so that
-// install.sh (which must reproduce this algorithm in shell) can be verified against
-// the same golden values. Cases include octets > 127 because that's where install.sh's
-// earlier awk '%c' approach silently corrupted output under UTF-8 locales on Linux.
+// known vectors. Include octets > 127 to catch byte/character encoding mixups.
 func TestIPToBase32_PinnedVectors(t *testing.T) {
 	cases := []struct {
 		ip, want string
@@ -94,6 +93,41 @@ func TestIPToBase32_PinnedVectors(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Errorf("IPToBase32(%q) = %q, want %q", tc.ip, got, tc.want)
+		}
+	}
+}
+
+func TestDiscoverReflectorDomain(t *testing.T) {
+	discover4 := func() (string, error) { return "203.0.113.10", nil }
+	for _, tc := range []struct {
+		name     string
+		ipv6     string
+		probeErr error
+		want     string
+	}{
+		{"dual", "2001:db8::1", nil, "zmahccq8eaaq3oaaaaaaaaaaaaaaaaaaae888888.dns.passim.io"},
+		{"no IPv6", "", fmt.Errorf("no route"), "zmahccq8.dns.passim.io"},
+		{"IPv4-mapped", "::ffff:203.0.113.10", nil, "zmahccq8.dns.passim.io"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			domain, err := discoverDomain("DNS.Passim.IO.", discover4, func() (string, error) { return tc.ipv6, tc.probeErr })
+			if err != nil || domain != tc.want {
+				t.Fatalf("domain = %q, %v; want %q", domain, err, tc.want)
+			}
+		})
+	}
+	if domain, err := discoverDomain("dns.passim.io", discover4, nil); err != nil || domain != "zmahccq8.dns.passim.io" {
+		t.Fatalf("IPv4-only domain = %q, %v", domain, err)
+	}
+}
+
+func TestNormalizeDomain(t *testing.T) {
+	if got, err := NormalizeDomain(" Management.Example.NET. "); err != nil || got != "management.example.net" {
+		t.Fatalf("hostname = %q, %v", got, err)
+	}
+	for _, invalid := range []string{"https://example.net", "example.net:8443", "example.net/path", "*.example.net", "192.0.2.1", "2001:db8::1", "a..example.net", "-a.example.net"} {
+		if _, err := NormalizeDomain(invalid); err == nil {
+			t.Errorf("accepted %q", invalid)
 		}
 	}
 }

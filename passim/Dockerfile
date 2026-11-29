@@ -43,7 +43,7 @@ VOLUME /data
 EXPOSE 8443 80
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD wget -qO /dev/null http://localhost:80/healthz || exit 1
+  CMD if [ "${SSL_MODE}" = off ]; then wget -qO /dev/null "http://localhost:${PORT:-8443}/api/version"; else wget -qO /dev/null http://localhost:80/healthz; fi
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["passim"]

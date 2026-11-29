@@ -101,6 +101,20 @@ func TestSSLManager_SelfSigned_GetTLSConfig(t *testing.T) {
 	}
 }
 
+func TestSSLManager_RejectsCustomCertificateForWrongHostname(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := GenerateSelfSigned(filepath.Join(dir, "certs")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewSSLManager(SSLManagerConfig{Mode: "custom", Domain: "management.example.net", DataDir: dir})
+	if err := mgr.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.GetTLSConfig(); err == nil {
+		t.Fatal("accepted a certificate for localhost as the canonical management hostname")
+	}
+}
+
 func TestSSLManager_Auto_Init(t *testing.T) {
 	dir := t.TempDir()
 

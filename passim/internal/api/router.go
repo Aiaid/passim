@@ -27,23 +27,27 @@ type MetricsCollector interface {
 }
 
 type Deps struct {
-	DB        *sql.DB
-	JWT       *auth.JWTManager
-	WebAuthn  *auth.WebAuthnManager
-	Pairing   *auth.PairingStore
-	Docker    docker.DockerClient
-	Templates *template.Registry
-	SSL       *ssl.SSLManager
-	Iperf     *speedtest.IperfServer
-	Tasks     *task.Queue
-	SSE        *sse.Broker
-	NodeHub    NodeHub
-	DataDir          string
-	DataVolume       string // Docker named volume for DataDir (auto-discovered)
-	DataHostPath     string // Host bind-mount source for DataDir (auto-discovered)
-	Checker          *update.Checker
-	Updater          *update.Updater
-	MetricsCollector MetricsCollector
+	DB                *sql.DB
+	JWT               *auth.JWTManager
+	WebAuthn          *auth.WebAuthnManager
+	Pairing           *auth.PairingStore
+	Docker            docker.DockerClient
+	Templates         *template.Registry
+	SSL               *ssl.SSLManager
+	Iperf             *speedtest.IperfServer
+	Tasks             *task.Queue
+	SSE               *sse.Broker
+	NodeHub           NodeHub
+	DataDir           string
+	DataVolume        string // Docker named volume for DataDir (auto-discovered)
+	DataHostPath      string // Host bind-mount source for DataDir (auto-discovered)
+	DualStackNetwork  string // Passim's primary Docker bridge when dual stack is enabled
+	AppNetwork        string // Shared Docker app bridge, defaults to "passim"
+	DualStackBindIPv4 string
+	DualStackBindIPv6 string
+	Checker           *update.Checker
+	Updater           *update.Updater
+	MetricsCollector  MetricsCollector
 }
 
 func NewRouter(deps Deps) http.Handler {

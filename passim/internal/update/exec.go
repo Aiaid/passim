@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -55,14 +56,18 @@ func ExecSwitch(ctx context.Context, dockerClient docker.DockerClient, targetID,
 	}
 
 	newCfg := &docker.ContainerConfig{
-		Name:          name,
-		Image:         cfg.Image,
-		Env:           cfg.Env,
-		Volumes:       cfg.Binds,
-		Ports:         ports,
-		Labels:        cfg.Labels,
-		CapAdd:        cfg.CapAdd,
-		RestartPolicy: cfg.RestartPolicy,
+		Name:             name,
+		Image:            cfg.Image,
+		Env:              cfg.Env,
+		Volumes:          cfg.Binds,
+		Mounts:           cfg.Mounts,
+		Ports:            ports,
+		PortBindings:     cfg.PublishedPorts,
+		NetworkMode:      cfg.NetworkMode,
+		NetworkEndpoints: cfg.NetworkEndpoints,
+		Labels:           cfg.Labels,
+		CapAdd:           cfg.CapAdd,
+		RestartPolicy:    cfg.RestartPolicy,
 	}
 
 	log.Printf("update-exec: creating new container %s with image %s", name, cfg.Image)
@@ -75,11 +80,15 @@ func ExecSwitch(ctx context.Context, dockerClient docker.DockerClient, targetID,
 	// Health check — wait for the new container to respond.
 	// Use container IP because default bridge doesn't support name DNS.
 	containerIP := ""
-	if info, inspErr := dockerClient.InspectContainer(ctx, newID); inspErr == nil {
-		for _, net := range info.NetworkSettings.Networks {
-			if net.IPAddress != "" {
-				containerIP = net.IPAddress
-				break
+	if info, inspErr := dockerClient.InspectContainer(ctx, newID); inspErr == nil && info.NetworkSettings != nil {
+		primary := cfg.NetworkMode
+		if primary == "" || primary == "default" {
+			primary = "bridge"
+		}
+		if endpoint := info.NetworkSettings.Networks[primary]; endpoint != nil {
+			containerIP = endpoint.IPAddress
+			if containerIP == "" {
+				containerIP = endpoint.GlobalIPv6Address
 			}
 		}
 	}
@@ -139,8 +148,8 @@ func waitForHealthy(ctx context.Context, host string, timeout time.Duration) err
 
 	// Try both HTTPS and HTTP — passim may run with SSL off
 	urls := []string{
-		fmt.Sprintf("https://%s:8443/api/version", host),
-		fmt.Sprintf("http://%s:8443/api/version", host),
+		"https://" + net.JoinHostPort(host, "8443") + "/api/version",
+		"http://" + net.JoinHostPort(host, "8443") + "/api/version",
 	}
 
 	for time.Now().Before(deadline) {

@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/passim/passim/internal/db"
 	"github.com/passim/passim/internal/docker"
+	"github.com/passim/passim/internal/ssl"
 	tmpl "github.com/passim/passim/internal/template"
 )
 
@@ -73,7 +76,7 @@ func deployAppHandler(deps Deps) gin.HandlerFunc {
 		}
 		if existing != nil {
 			c.JSON(http.StatusConflict, gin.H{
-				"error": "template already deployed",
+				"error":  "template already deployed",
 				"app_id": existing.ID,
 				"status": existing.Status,
 			})
@@ -97,78 +100,16 @@ func deployAppHandler(deps Deps) gin.HandlerFunc {
 			tmpl.ResolveGeneratedDefaults(merged, generated)
 		}
 
-
-
-		// 4. Render template
-		dataDir := deps.DataDir
-		if dataDir == "" {
-			dataDir = defaultDataDir
-		}
-		appID := uuid.New().String()
-		hostname, _ := os.Hostname()
-		tz := os.Getenv("TZ")
-		if tz == "" {
-			tz = time.Now().Location().String()
-		}
-		appPublicIP, _, _, _, _ := readGeo()
-		var sslDomain string
-		if deps.SSL != nil {
-			sslDomain = deps.SSL.GetDomain()
-		}
-		port := os.Getenv("PORT")
-		if port == "" {
-			port = "8443"
-		}
-		nodeInfo := tmpl.NodeInfo{
-			PublicIP:    appPublicIP,
-			Timezone:    tz,
-			Hostname:    hostname,
-			DataDir:     dataDir,
-			Domain:      sslDomain,
-			Port:        port,
-		}
-		// Resolve {{node.*}} placeholder defaults in settings (e.g. "{{node.Domain}}")
-		tmpl.ResolveNodeDefaults(merged, nodeInfo)
-
-		appDir := filepath.Join(dataDir, "apps", t.Name+"-"+appID[:8])
-		rendered, err := tmpl.Render(t, tmpl.RenderData{
-			Settings:  merged,
-			Node:      nodeInfo,
-			Generated: generated,
-			App:       tmpl.AppInfo{Dir: appDir, ID: appID},
-		})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "render failed: " + err.Error()})
+		if err := validateHysteriaNetwork(deps, t.Name, merged); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 
-		// 5. Build deploy request
-
-		var configFiles []docker.DeployConfigFile
-		for _, cf := range rendered.ConfigFiles {
-			configFiles = append(configFiles, docker.DeployConfigFile{
-				Path:    cf.Path,
-				Content: cf.Content,
-			})
-		}
-
-		deployReq := &docker.DeployRequest{
-			AppID:       appID,
-			AppName:     t.Name,
-			Image:       rendered.Image,
-			Env:         rendered.Environment,
-			Ports:       rendered.Ports,
-			Volumes:     rendered.Volumes,
-			Labels:      rendered.Labels,
-			CapAdd:      rendered.CapAdd,
-			Sysctls:     rendered.Sysctls,
-			Args:        rendered.Args,
-			ExtraHosts:  rendered.ExtraHosts,
-			NetworkName: "passim",
-			ConfigFiles:  configFiles,
-			DataDir:      dataDir,
-			DataVolume:   deps.DataVolume,
-			DataHostPath: deps.DataHostPath,
+		appID := uuid.New().String()
+		deployReq, err := buildDeployReq(deps, t, appID, merged, generated)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "render failed: " + err.Error()})
+			return
 		}
 
 		// Async path: enqueue deploy task
@@ -367,6 +308,26 @@ type updateAppRequest struct {
 	Settings map[string]interface{} `json:"settings"`
 }
 
+func validateHysteriaNetwork(deps Deps, name string, settings map[string]interface{}) error {
+	if name != "hysteria" || settings["dual_stack"] != true {
+		return nil
+	}
+	if deps.DualStackNetwork == "" {
+		return fmt.Errorf("Hysteria dual stack requires a dual-stack Passim installation")
+	}
+	if deps.SSL == nil || deps.SSL.GetDomain() == "" || deps.SSL.GetMode() == "self-signed" {
+		return fmt.Errorf("Hysteria dual stack requires a trusted Passim TLS certificate with a DNS hostname")
+	}
+	if hostname, _ := settings["client_hostname"].(string); hostname != "" {
+		canonical, err := ssl.NormalizeDomain(hostname)
+		if err != nil {
+			return fmt.Errorf("client hostname: %w", err)
+		}
+		settings["client_hostname"] = canonical
+	}
+	return nil
+}
+
 // buildDeployReq renders a template with the given settings and returns a DeployRequest.
 func buildDeployReq(deps Deps, t *tmpl.Template, appID string, settings map[string]interface{}, generated map[string]string) (*docker.DeployRequest, error) {
 	dataDir := deps.DataDir
@@ -378,26 +339,28 @@ func buildDeployReq(deps Deps, t *tmpl.Template, appID string, settings map[stri
 	if tz == "" {
 		tz = time.Now().Location().String()
 	}
-	redeployIP, _, _, _, _ := readGeo()
-	var redeployDomain string
+	publicIP, _, _, _, _ := readGeo()
+	var domain string
 	if deps.SSL != nil {
-		redeployDomain = deps.SSL.GetDomain()
+		domain = deps.SSL.GetDomain()
 	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8443"
 	}
+	node := tmpl.NodeInfo{
+		PublicIP: publicIP,
+		Timezone: tz,
+		Hostname: hostname,
+		DataDir:  dataDir,
+		Domain:   domain,
+		Port:     port,
+	}
+	tmpl.ResolveNodeDefaults(settings, node)
 	appDir := filepath.Join(dataDir, "apps", t.Name+"-"+appID[:8])
 	rendered, err := tmpl.Render(t, tmpl.RenderData{
-		Settings: settings,
-		Node: tmpl.NodeInfo{
-			PublicIP:    redeployIP,
-			Timezone:    tz,
-			Hostname:    hostname,
-			DataDir:     dataDir,
-			Domain:      redeployDomain,
-			Port:        port,
-		},
+		Settings:  settings,
+		Node:      node,
 		Generated: generated,
 		App:       tmpl.AppInfo{Dir: appDir, ID: appID},
 	})
@@ -412,25 +375,42 @@ func buildDeployReq(deps Deps, t *tmpl.Template, appID string, settings map[stri
 			Content: cf.Content,
 		})
 	}
+	appNetwork := deps.AppNetwork
+	if appNetwork == "" {
+		appNetwork = "passim"
+	}
 
-	return &docker.DeployRequest{
-		AppID:       appID,
-		AppName:     t.Name,
-		Image:       rendered.Image,
-		Env:         rendered.Environment,
-		Ports:       rendered.Ports,
-		Volumes:     rendered.Volumes,
-		Labels:      rendered.Labels,
-		CapAdd:      rendered.CapAdd,
-		Sysctls:     rendered.Sysctls,
-		Args:        rendered.Args,
-		ExtraHosts:  rendered.ExtraHosts,
+	req := &docker.DeployRequest{
+		AppID:        appID,
+		AppName:      t.Name,
+		Image:        rendered.Image,
+		Env:          rendered.Environment,
+		Ports:        rendered.Ports,
+		Volumes:      rendered.Volumes,
+		Labels:       rendered.Labels,
+		CapAdd:       rendered.CapAdd,
+		Sysctls:      rendered.Sysctls,
+		Args:         rendered.Args,
+		ExtraHosts:   rendered.ExtraHosts,
 		ConfigFiles:  configFiles,
 		DataDir:      dataDir,
 		DataVolume:   deps.DataVolume,
 		DataHostPath: deps.DataHostPath,
-		NetworkName:  "passim",
-	}, nil
+		NetworkName:  appNetwork,
+	}
+	if t.Name == "hysteria" && settings["dual_stack"] == true {
+		req.DualStackNetwork = deps.DualStackNetwork
+		bind4, bind6 := deps.DualStackBindIPv4, deps.DualStackBindIPv6
+		if bind4 == "" {
+			bind4 = "0.0.0.0"
+		}
+		if bind6 == "" {
+			bind6 = "::"
+		}
+		hostPort := fmt.Sprint(settings["port"])
+		req.Ports = []string{net.JoinHostPort(bind4, hostPort) + ":443/udp", net.JoinHostPort(bind6, hostPort) + ":443/udp"}
+	}
+	return req, nil
 }
 
 func updateAppHandler(deps Deps) gin.HandlerFunc {
@@ -468,6 +448,21 @@ func updateAppHandler(deps Deps) gin.HandlerFunc {
 			return
 		}
 
+		// Keep existing Hysteria credentials and settings on a partial update.
+		if app.Template == "hysteria" {
+			var settings map[string]interface{}
+			if err := json.Unmarshal([]byte(app.Settings), &settings); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid stored app settings"})
+				return
+			}
+			if settings == nil {
+				settings = make(map[string]interface{})
+			}
+			for key, value := range req.Settings {
+				settings[key] = value
+			}
+			req.Settings = settings
+		}
 		// Validate and merge settings
 		if req.Settings == nil {
 			req.Settings = make(map[string]interface{})
@@ -478,27 +473,54 @@ func updateAppHandler(deps Deps) gin.HandlerFunc {
 			return
 		}
 
-		// Save settings to DB
-		settingsJSON, _ := json.Marshal(merged)
-		if err := db.UpdateAppSettings(deps.DB, id, string(settingsJSON)); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if err := validateHysteriaNetwork(deps, t.Name, merged); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		var generated map[string]string
+		if app.Generated != "" {
+			if err := json.Unmarshal([]byte(app.Generated), &generated); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid stored app generated values"})
+				return
+			}
+		}
+		tmpl.ResolveGeneratedDefaults(merged, generated)
 
 		// Render template and rebuild container with new settings
-		deployReq, err := buildDeployReq(deps, t, app.ID, merged, nil)
+		deployReq, err := buildDeployReq(deps, t, app.ID, merged, generated)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "render failed: " + err.Error()})
 			return
 		}
+		settingsJSON, _ := json.Marshal(merged)
+		started, err := db.BeginAppRedeploy(deps.DB, id)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if !started {
+			c.JSON(http.StatusConflict, gin.H{"error": "app is already being changed"})
+			return
+		}
+		// Hysteria's subscription endpoint changes with the container's ports.
+		// Publish its settings only once the replacement is ready. Other apps
+		// keep reporting accepted settings as soon as the patch is submitted.
+		pendingSettings := string(settingsJSON)
+		if t.Name != "hysteria" {
+			if err := db.UpdateAppSettings(deps.DB, id, pendingSettings); err != nil {
+				_ = db.UpdateApp(deps.DB, id, app.Status, app.ContainerID)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			pendingSettings = ""
+		}
 
 		// Async path: enqueue redeploy task
 		if deps.Tasks != nil {
-			_ = db.UpdateApp(deps.DB, id, "deploying", app.ContainerID)
-
-			payload, _ := json.Marshal(deployReq)
+			payload, _ := json.Marshal(deployTaskPayload{DeployRequest: *deployReq, Settings: pendingSettings})
 			taskID, err := deps.Tasks.Enqueue("deploy", app.ID, string(payload))
 			if err != nil {
+				_ = db.UpdateApp(deps.DB, id, app.Status, app.ContainerID)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "enqueue redeploy: " + err.Error()})
 				return
 			}
@@ -515,11 +537,15 @@ func updateAppHandler(deps Deps) gin.HandlerFunc {
 		ensureSharedCertForDeploy(deps, deployReq)
 		result, err := docker.Deploy(c.Request.Context(), deps.Docker, deployReq)
 		if err != nil {
+			_ = db.UpdateApp(deps.DB, id, "failed", app.ContainerID)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "redeploy failed: " + err.Error()})
 			return
 		}
 
-		_ = db.UpdateApp(deps.DB, id, "running", result.ContainerID)
+		if err := db.FinishAppDeploy(deps.DB, id, result.ContainerID, pendingSettings); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		notifyRefresh(deps, "_:apps", "_:containers")
 
 		updated, _ := db.GetApp(deps.DB, id)

@@ -58,12 +58,18 @@ func RegisterTaskHandlers(q *task.Queue, deps Deps) {
 	RegisterStackTaskHandlers(q, deps)
 }
 
+type deployTaskPayload struct {
+	docker.DeployRequest
+	Settings string `json:"settings,omitempty"`
+}
+
 func makeDeployHandler(deps Deps) task.TaskHandler {
 	return func(ctx context.Context, t *task.Task) error {
-		var req docker.DeployRequest
-		if err := json.Unmarshal([]byte(t.Payload), &req); err != nil {
+		var payload deployTaskPayload
+		if err := json.Unmarshal([]byte(t.Payload), &payload); err != nil {
 			return fmt.Errorf("parse deploy payload: %w", err)
 		}
+		req := payload.DeployRequest
 
 		appID := t.Target // target is the app ID
 
@@ -100,8 +106,8 @@ func makeDeployHandler(deps Deps) task.TaskHandler {
 		}
 
 		// Update app status to running with container ID
-		if err := db.UpdateApp(deps.DB, appID, "running", result.ContainerID); err != nil {
-			log.Printf("task %s: failed to update app %s: %v", t.ID, appID, err)
+		if err := db.FinishAppDeploy(deps.DB, appID, result.ContainerID, payload.Settings); err != nil {
+			return fmt.Errorf("save deployed app %s: %w", appID, err)
 		}
 
 		// Auto-create default user for apps using http_auth
