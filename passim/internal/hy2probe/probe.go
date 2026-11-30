@@ -23,6 +23,9 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
+// ErrHandshakeTimeout indicates that the peer did not complete the QUIC handshake.
+var ErrHandshakeTimeout = errors.New("Hysteria QUIC handshake timed out")
+
 type Config struct {
 	Host, ServerName string
 	Port             uint16
@@ -140,6 +143,11 @@ func (c Config) checkAddress(ctx context.Context, addr netip.AddrPort, statsAddr
 	}
 	conn, err := quic.DialAddr(ctx, addr.String(), tlsConfig, &quic.Config{EnableDatagrams: true})
 	if err != nil {
+		var handshake *quic.HandshakeTimeoutError
+		var idle *quic.IdleTimeoutError
+		if errors.As(err, &handshake) || errors.As(err, &idle) || errors.Is(err, context.DeadlineExceeded) {
+			return ErrHandshakeTimeout
+		}
 		return errors.New("QUIC connection or server certificate verification failed")
 	}
 	defer conn.CloseWithError(0, "")

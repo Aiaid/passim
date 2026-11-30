@@ -11,6 +11,7 @@ import (
 
 	"github.com/passim/passim/internal/db"
 	"github.com/passim/passim/internal/docker"
+	"github.com/passim/passim/internal/hy2probe"
 	"github.com/passim/passim/internal/hy2release"
 	"github.com/passim/passim/internal/task"
 )
@@ -205,7 +206,7 @@ func (m *Hy2Maintenance) enqueue(ctx context.Context, deps Deps, app *db.App, re
 		if err := m.engine.Hy2RollbackReady(ctx, app.ID, app.ContainerID, old.ID); err != nil {
 			return "", fmt.Errorf("rollback preflight: %w", err)
 		}
-		if err := m.probe(ctx, deps, app); err != nil {
+		if err := m.probeWithHandshakeRetry(ctx, deps, app); err != nil {
 			return "", fmt.Errorf("baseline client verification: %w", err)
 		}
 	}
@@ -339,7 +340,7 @@ func (m *Hy2Maintenance) run(ctx context.Context, deps Deps, t *task.Task) error
 	if err := m.engine.Hy2RollbackReady(ctx, app.ID, a.OldContainer, a.OldImage); err != nil {
 		return fail("Rollback preflight failed before pull. " + err.Error())
 	}
-	if err = m.probe(ctx, deps, app); err != nil {
+	if err = m.probeWithHandshakeRetry(ctx, deps, app); err != nil {
 		return fail("Baseline client verification failed. The old container was left in place. " + err.Error())
 	}
 	if _, err := deps.DB.Exec(`UPDATE hy2_attempts SET pull_started=1 WHERE id=?`, t.ID); err != nil {
@@ -357,7 +358,7 @@ func (m *Hy2Maintenance) run(ctx context.Context, deps Deps, t *task.Task) error
 	if a.Automatic {
 		// A long pull can outlive a healthy baseline. Verify the still-running
 		// original again before committing an unattended cutover.
-		if err := m.probe(ctx, deps, app); err != nil {
+		if err := m.probeWithHandshakeRetry(ctx, deps, app); err != nil {
 			return deferInstall("Original client connectivity failed before switching. "+err.Error(), candidate)
 		}
 	}
@@ -399,7 +400,7 @@ func (m *Hy2Maintenance) run(ctx context.Context, deps Deps, t *task.Task) error
 	if err = m.engine.Hy2Restore(rollback, app.ID, a.OldContainer, candidate, t.ID); err == nil {
 		restored, e := m.engine.Hy2Inspect(rollback, app.ID, a.OldContainer)
 		if e == nil && restored.ID == a.OldImage {
-			if e = m.probe(rollback, deps, app); e == nil {
+			if e = m.probeWithHandshakeRetry(rollback, deps, app); e == nil {
 				outcome = "restored"
 				detail = reason + " The original container passed client verification."
 			} else {
@@ -414,6 +415,22 @@ func (m *Hy2Maintenance) run(ctx context.Context, deps Deps, t *task.Task) error
 		deps.MetricsCollector.StopPolling(app.ID)
 	}
 	return fmt.Errorf("%s: %s", outcome, detail)
+}
+
+func (m *Hy2Maintenance) probeWithHandshakeRetry(ctx context.Context, deps Deps, app *db.App) error {
+	startup, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	for {
+		err := m.probe(startup, deps, app)
+		if !errors.Is(err, hy2probe.ErrHandshakeTimeout) {
+			return err
+		}
+		select {
+		case <-startup.Done():
+			return err
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func (m *Hy2Maintenance) verifyCandidate(ctx context.Context, deps Deps, app *db.App, id string, a hy2Attempt) error {
@@ -431,7 +448,10 @@ func (m *Hy2Maintenance) verifyCandidate(ctx context.Context, deps Deps, app *db
 		if err != nil || image.Version != a.Version || (image.Ref != a.Image && !slices.Contains(image.Digests, a.Image)) {
 			return errors.New("The running candidate does not match the checked release.")
 		}
-		if err := m.probe(ctx, deps, app); err != nil {
+		// A dropped QUIC handshake does not establish that the TLS or
+		// application check failed. Each sample must still complete before
+		// the candidate is accepted.
+		if err := m.probeWithHandshakeRetry(ctx, deps, app); err != nil {
 			return err
 		}
 	}

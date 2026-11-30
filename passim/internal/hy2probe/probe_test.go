@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -128,12 +129,23 @@ func TestProbeOfficialServer(t *testing.T) {
 			cfg.Host = host
 			addr := netip.MustParseAddr(host)
 			check := func(cfg Config) error {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				// The bare loopback fixture can also drop a handshake.
+				// Retry that transport failure, not a TLS or auth rejection.
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				if addr.Is4() {
-					return cfg.check(ctx, stats)
+				for {
+					attempt, stop := context.WithTimeout(ctx, 5*time.Second)
+					var err error
+					if addr.Is4() {
+						err = cfg.check(attempt, stats)
+					} else {
+						err = cfg.checkAddress(attempt, netip.AddrPortFrom(addr, cfg.Port), stats)
+					}
+					stop()
+					if !errors.Is(err, ErrHandshakeTimeout) || ctx.Err() != nil {
+						return err
+					}
 				}
-				return cfg.checkAddress(ctx, netip.AddrPortFrom(addr, cfg.Port), stats)
 			}
 			if err := check(cfg); err != nil {
 				t.Fatal(err)
@@ -145,7 +157,7 @@ func TestProbeOfficialServer(t *testing.T) {
 			}{
 				{"bad auth", func(c *Config) { c.Password = "unusable" }, "rejected probe credentials"},
 				{"bad stats", func(c *Config) { c.StatsSecret = "unusable" }, "did not confirm"},
-				{"bad TLS identity", func(c *Config) { c.ServerName = "wrong.invalid" }, ""},
+				{"bad TLS identity", func(c *Config) { c.ServerName = "wrong.invalid" }, "certificate"},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					changed := cfg

@@ -11,6 +11,7 @@ import (
 
 	"github.com/passim/passim/internal/db"
 	"github.com/passim/passim/internal/docker"
+	"github.com/passim/passim/internal/hy2probe"
 	"github.com/passim/passim/internal/task"
 )
 
@@ -491,6 +492,33 @@ func TestHy2QueuedAutomaticRechecksBeforeSwitch(t *testing.T) {
 			}
 			if change == "probe after pull" && (s.Status != "deferred" || s.History[0].Candidate != "new" || f.engine.pulls != 1 || f.engine.restores != 0) {
 				t.Fatalf("prepared candidate and deferred outcome were not retained: %+v", s)
+			}
+		})
+	}
+}
+
+func TestHy2ProbeRetriesHandshakeTimeoutOnly(t *testing.T) {
+	fatal := errors.New("certificate mismatch")
+	for _, tt := range []struct {
+		name      string
+		first     error
+		wantCalls int
+		wantErr   error
+	}{
+		{"slow-listener", hy2probe.ErrHandshakeTimeout, 2, nil},
+		{"invalid-certificate", fatal, 1, fatal},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int
+			m := Hy2Maintenance{probe: func(context.Context, Deps, *db.App) error {
+				calls++
+				if calls == 1 {
+					return tt.first
+				}
+				return nil
+			}}
+			if err := m.probeWithHandshakeRetry(context.Background(), Deps{}, &db.App{}); !errors.Is(err, tt.wantErr) || calls != tt.wantCalls {
+				t.Fatalf("probe outcome = %v after %d calls; want %v after %d", err, calls, tt.wantErr, tt.wantCalls)
 			}
 		})
 	}
