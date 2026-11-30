@@ -225,7 +225,6 @@ func main() {
 
 	// Task queue
 	taskQueue := task.NewQueue(database, 100)
-	taskQueue.Start(2)
 
 	// SSE broker
 	sseBroker := sse.NewBroker()
@@ -324,6 +323,7 @@ func main() {
 		WebAuthn:          webauthnMgr,
 		Pairing:           pairingStore,
 		Docker:            dockerClient,
+		Hy2:               api.NewHy2Maintenance(dockerClient),
 		Templates:         registry,
 		SSL:               sslMgr,
 		Iperf:             iperfSrv,
@@ -343,7 +343,15 @@ func main() {
 	}
 
 	// Register task handlers (deploy/undeploy) — after deps assembled
+	if dockerClient == nil {
+		deps.Docker = nil
+	}
 	api.RegisterTaskHandlers(taskQueue, deps)
+	if err := api.RecoverHy2Updates(database); err != nil {
+		log.Fatalf("recover Hy2 maintenance journal: %v", err)
+	}
+	taskQueue.Start(2)
+	defer taskQueue.Stop()
 
 	// Start metrics polling for running apps with metrics config
 	if metricsCollector != nil {
@@ -416,6 +424,7 @@ func main() {
 	updateCtx, updateCancel := context.WithCancel(context.Background())
 	defer updateCancel()
 	checker.StartBackground(updateCtx, 24*time.Hour)
+	api.StartHy2Scheduler(updateCtx, deps)
 
 	// If the operator launched this node with INVITE/HUB env vars, register
 	// with the hub in the background. Runs only on first boot (when Init

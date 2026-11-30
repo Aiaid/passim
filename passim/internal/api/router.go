@@ -32,6 +32,7 @@ type Deps struct {
 	WebAuthn          *auth.WebAuthnManager
 	Pairing           *auth.PairingStore
 	Docker            docker.DockerClient
+	Hy2               *Hy2Maintenance
 	Templates         *template.Registry
 	SSL               *ssl.SSLManager
 	Iperf             *speedtest.IperfServer
@@ -108,6 +109,7 @@ func NewRouter(deps Deps) http.Handler {
 		// Protected — JWT required
 		protected := api.Group("")
 		protected.Use(authMiddleware(deps.JWT, deps.DB))
+		protected.Use(hy2WriteGuard(deps))
 		{
 			// Protected passkey management routes
 			if deps.WebAuthn != nil {
@@ -139,6 +141,7 @@ func NewRouter(deps Deps) http.Handler {
 			protected.GET("/containers/:id/terminal", containerTerminalHandler(deps))
 
 			// App routes
+			registerHy2Routes(protected, deps)
 			protected.POST("/apps", deployAppHandler(deps))
 			protected.GET("/apps", listAppsHandler(deps))
 			protected.GET("/apps/:id", getAppHandler(deps))

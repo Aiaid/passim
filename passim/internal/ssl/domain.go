@@ -86,7 +86,11 @@ func IPToBase32(ipStr string) (string, error) {
 
 // DiscoverPublicIP returns the node's public IPv4 address.
 func DiscoverPublicIP() (string, error) {
-	return discoverIP("tcp4", []string{
+	return DiscoverPublicIPContext(context.Background())
+}
+
+func DiscoverPublicIPContext(ctx context.Context) (string, error) {
+	return discoverIP(ctx, "tcp4", []string{
 		"https://api4.ipify.org",
 		"https://ipv4.icanhazip.com",
 		"https://ifconfig.me/ip",
@@ -95,13 +99,13 @@ func DiscoverPublicIP() (string, error) {
 
 // DiscoverPublicIPv6 returns the node's public IPv6 address.
 func DiscoverPublicIPv6() (string, error) {
-	return discoverIP("tcp6", []string{
+	return discoverIP(context.Background(), "tcp6", []string{
 		"https://api6.ipify.org",
 		"https://ipv6.icanhazip.com",
 	})
 }
 
-func discoverIP(family string, services []string) (string, error) {
+func discoverIP(ctx context.Context, family string, services []string) (string, error) {
 	// Discover this container's egress address over the requested family.
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -111,7 +115,11 @@ func discoverIP(family string, services []string) (string, error) {
 	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
 
 	for _, url := range services {
-		resp, err := client.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			continue
 		}

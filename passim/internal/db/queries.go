@@ -100,7 +100,7 @@ func GetActiveAppByTemplate(database *sql.DB, templateName string) (*App, error)
 	var a App
 	err := database.QueryRow(
 		`SELECT id, template, settings, COALESCE(generated,'{}'), status, COALESCE(container_id,''), COALESCE(deployed_at,''), COALESCE(updated_at,'')
-		 FROM apps WHERE template = ? AND status IN ('running', 'deploying') LIMIT 1`, templateName,
+		 FROM apps WHERE template = ? AND status IN ('running', 'deploying', 'image_updating', 'image_review') LIMIT 1`, templateName,
 	).Scan(&a.ID, &a.Template, &a.Settings, &a.Generated, &a.Status, &a.ContainerID, &a.DeployedAt, &a.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -145,7 +145,7 @@ func UpdateAppSettings(database *sql.DB, id string, settings string) error {
 
 func BeginAppRedeploy(database *sql.DB, id string) (bool, error) {
 	res, err := database.Exec(`UPDATE apps SET status = 'deploying', updated_at = ?
-		WHERE id = ? AND status NOT IN ('deploying', 'undeploying')`, time.Now().UTC().Format(time.RFC3339), id)
+		WHERE id = ? AND status NOT IN ('deploying', 'undeploying', 'image_updating', 'image_review')`, time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return false, err
 	}

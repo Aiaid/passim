@@ -24,6 +24,7 @@ import { useContainerLogs, useNodeContainerLogs } from '@/features/containers/qu
 import { useTemplateForApp, useTemplateDetail } from './queries';
 import { ClientConfig } from './client-config';
 import { AppSettingsForm } from './app-settings-form';
+import { AppImageUpdateSettings } from './app-image-update-settings';
 import { ConnectionGuide } from './connection-guide';
 import { AppUsersTab } from './app-users-tab';
 import { AppTrafficTab } from './app-traffic-tab';
@@ -523,7 +524,8 @@ function LocalInstanceTabs({ app, template, templateDetail }: TabCommonProps) {
         )}
       </TabsContent>
 
-      <TabsContent value="settings" className="mt-6">
+      <TabsContent value="settings" className="mt-6 space-y-6">
+        {app.template === 'hysteria' && <AppImageUpdateSettings key={app.id} appId={app.id} />}
         <Card>
           <CardContent className="pt-6">
             <AppSettingsForm

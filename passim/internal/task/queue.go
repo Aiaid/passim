@@ -73,6 +73,34 @@ func (q *Queue) Enqueue(taskType, target, payload string) (string, error) {
 	return t.ID, nil
 }
 
+// EnqueueOnce journals a non-replayable operation and its task in one transaction.
+// A full queue refuses the operation before its reservation is committed.
+func (q *Queue) EnqueueOnce(taskType, target string, reserve func(*sql.Tx, string) error) (string, error) {
+	t := &Task{ID: uuid.NewString(), Target: target, Type: taskType, Payload: "{}", Status: StatusQueued, MaxRetries: 1}
+	tx, err := q.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err = reserve(tx, t.ID); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`INSERT INTO tasks(id,type,target,payload,status,max_retries) VALUES(?,?,?,?,?,1)`,
+		t.ID, t.Type, t.Target, t.Payload, t.Status); err != nil {
+		return "", err
+	}
+	// The worker must wait for commit before touching the task.
+	t.ready = make(chan bool, 1)
+	select {
+	case q.ch <- t:
+		err = tx.Commit()
+		t.ready <- err == nil
+		return t.ID, err
+	default:
+		return "", fmt.Errorf("task queue full")
+	}
+}
+
 // Start launches worker goroutines and recovers any pending tasks from the database.
 func (q *Queue) Start(workers int) {
 	ctx, cancel := context.WithCancel(context.Background())

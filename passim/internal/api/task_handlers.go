@@ -55,6 +55,11 @@ func volumesNeedSharedCert(volumes []string, sharedDir string) bool {
 func RegisterTaskHandlers(q *task.Queue, deps Deps) {
 	q.RegisterHandler("deploy", makeDeployHandler(deps))
 	q.RegisterHandler("undeploy", makeUndeployHandler(deps))
+	if deps.Hy2 != nil {
+		q.RegisterHandler("hy2-image-update", func(ctx context.Context, t *task.Task) error {
+			return deps.Hy2.run(ctx, deps, t)
+		})
+	}
 	RegisterStackTaskHandlers(q, deps)
 }
 
@@ -162,6 +167,11 @@ func makeUndeployHandler(deps Deps) task.TaskHandler {
 		}
 
 		// Stop metrics polling before removing the container
+		if payload.Template == "hysteria" {
+			if err := removeHy2HistoryContainers(ctx, deps, payload.AppID, payload.ContainerID); err != nil {
+				return fmt.Errorf("remove retained Hysteria containers: %w", err)
+			}
+		}
 		if deps.MetricsCollector != nil {
 			deps.MetricsCollector.StopPolling(payload.AppID)
 		}

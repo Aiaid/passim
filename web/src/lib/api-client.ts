@@ -130,6 +130,22 @@ export const api = {
   updateApp: (id: string, settings: Record<string, unknown>) =>
     request<{ status: string; task_id?: string; settings?: Record<string, unknown> }>(`/apps/${id}`, { method: 'PATCH', body: JSON.stringify({ settings }) }),
   deleteApp: (id: string) => request<void>(`/apps/${id}`, { method: 'DELETE' }),
+  getAppImageUpdate: (id: string, signal?: AbortSignal) =>
+    request<AppImageUpdate>(`/apps/${id}/image-update`, { signal }),
+  checkAppImageUpdate: (id: string) =>
+    request<AppImageUpdate>(`/apps/${id}/image-update/check`, { method: 'POST' }),
+  installAppImageUpdate: (id: string, digest: string) =>
+    request<{ task_id: string }>(`/apps/${id}/image-update/install`, {
+      method: 'POST',
+      body: JSON.stringify({ digest }),
+    }),
+  setAppImageUpdatePolicy: (id: string, policy: AppImageUpdatePolicy) =>
+    request<AppImageUpdate>(`/apps/${id}/image-update/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  verifyAppImageRecovery: (id: string) =>
+    request<AppImageUpdate>(`/apps/${id}/image-update/verify-recovery`, { method: 'POST' }),
   getAppConfigs: (id: string) => request<string[]>(`/apps/${id}/configs`),
   getAppConfigFile: (id: string, filename: string) => request<{ content: string }>(`/apps/${id}/configs/${filename}`),
   getAppClientConfig: (id: string) => request<ClientConfigResponse>(`/apps/${id}/client-config`),
@@ -446,6 +462,39 @@ export interface AppResponse {
   container_id: string;
   deployed_at: string;
   updated_at: string;
+}
+
+export type AppImageUpdateStatus =
+  | 'idle' | 'check_failed' | 'available' | 'current'
+  | 'queued' | 'preparing' | 'switching' | 'verifying' | 'rolling_back'
+  | 'installed' | 'failed' | 'deferred' | 'restored' | 'rollback_failed' | 'manual_review';
+
+export interface AppImageUpdatePolicy {
+  auto_install: boolean;
+  window_hour_utc: number;
+}
+
+export interface AppImageUpdate extends AppImageUpdatePolicy {
+  policy_explicit?: boolean;
+  running_version?: string;
+  running_image?: string;
+  running_image_id?: string;
+  target_version?: string;
+  target_image?: string;
+  last_checked?: string;
+  status: AppImageUpdateStatus;
+  detail?: string;
+  history?: {
+    id: string;
+    status: AppImageUpdateStatus;
+    version?: string;
+    image?: string;
+    detail?: string;
+    old_container?: string;
+    old_image?: string;
+    candidate?: string;
+    created_at: string;
+  }[];
 }
 
 export interface Task {

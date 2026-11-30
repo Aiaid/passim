@@ -286,6 +286,12 @@ func deleteAppHandler(deps Deps) gin.HandlerFunc {
 		}
 
 		// Sync path: undeploy immediately
+		if app.Template == "hysteria" {
+			if err := removeHy2HistoryContainers(c.Request.Context(), deps, id, app.ContainerID); err != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": "could not verify and remove retained Hysteria containers"})
+				return
+			}
+		}
 		if deps.Docker != nil {
 			dataDir := deps.DataDir
 			if dataDir == "" {
@@ -493,6 +499,26 @@ func updateAppHandler(deps Deps) gin.HandlerFunc {
 			return
 		}
 		settingsJSON, _ := json.Marshal(merged)
+		// Keep configuration changes on the image previously verified for this instance.
+		if app.Template == "hysteria" {
+			var pin string
+			err := deps.DB.QueryRow("SELECT COALESCE((SELECT installed_pin FROM hy2_maintenance WHERE app_id=?), '')", id).Scan(&pin)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read installed image pin"})
+				return
+			}
+			if pin != "" {
+				deployReq.Image = pin
+			} else if deps.Hy2 != nil && deps.Hy2.engine != nil && app.Status == "running" {
+				// A legacy floating template must not silently upgrade on a settings edit.
+				im, err := deps.Hy2.engine.Hy2Inspect(c.Request.Context(), id, app.ContainerID)
+				if err != nil || len(im.Digests) == 0 {
+					c.JSON(http.StatusConflict, gin.H{"error": "cannot pin the running Hysteria image for the settings change"})
+					return
+				}
+				deployReq.Image = im.Digests[0]
+			}
+		}
 		started, err := db.BeginAppRedeploy(deps.DB, id)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

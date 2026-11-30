@@ -133,6 +133,35 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		revoked_at INTEGER
 	)`,
+
+	`CREATE TABLE IF NOT EXISTS hy2_maintenance (
+		app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+		auto_install INTEGER NOT NULL DEFAULT 1,
+		policy_explicit INTEGER NOT NULL DEFAULT 0,
+		window_hour INTEGER NOT NULL DEFAULT 3,
+		last_window TEXT NOT NULL DEFAULT '',
+		last_checked TEXT NOT NULL DEFAULT '',
+		target_version TEXT NOT NULL DEFAULT '',
+		target_image TEXT NOT NULL DEFAULT '',
+		installed_pin TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'idle',
+		detail TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE TABLE IF NOT EXISTS hy2_attempts (
+		id TEXT PRIMARY KEY,
+		app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+		version TEXT NOT NULL,
+		image TEXT NOT NULL,
+		old_container TEXT NOT NULL,
+		old_image TEXT NOT NULL,
+		candidate TEXT NOT NULL DEFAULT '',
+		pull_started INTEGER NOT NULL DEFAULT 0,
+		automatic INTEGER NOT NULL,
+		status TEXT NOT NULL,
+		detail TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_hy2_attempts_app ON hy2_attempts(app_id, created_at DESC)`,
 }
 
 // alterColumns are idempotent column additions for existing tables.
@@ -152,6 +181,17 @@ func Migrate(database *sql.DB) error {
 	}
 	for _, a := range alterColumns {
 		database.Exec(a) // ignore "duplicate column" errors
+	}
+	// Legacy rows cannot distinguish an observed default from an explicit
+	// opt-out. Preserve their values. New implicit rows explicitly set 0.
+	var hasPolicySource bool
+	if err := database.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('hy2_maintenance') WHERE name='policy_explicit')`).Scan(&hasPolicySource); err != nil {
+		return err
+	}
+	if !hasPolicySource {
+		if _, err := database.Exec(`ALTER TABLE hy2_maintenance ADD COLUMN policy_explicit INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return fmt.Errorf("migrate Hysteria policy source: %w", err)
+		}
 	}
 	return nil
 }
